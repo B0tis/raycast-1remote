@@ -1,0 +1,2 @@
+# LF everywhere. With Git's Windows default (CRLF), Prettier and therefore `npm run lint` fail.
+* text=auto eol=lf
