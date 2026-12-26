@@ -1,0 +1,43 @@
+{
+  "format": [
+    {
+      "files": ["src/**/*.{ts,tsx}"],
+      "run": ["node", "node_modules/prettier/bin/prettier.cjs", "--write", "--log-level=warn"],
+      "needs": "node_modules/prettier"
+    }
+  ],
+  "checks": [
+    {
+      "name": "formatting",
+      "files": ["src/**/*.{ts,tsx}"],
+      "run": ["node", "node_modules/prettier/bin/prettier.cjs", "--check", "--log-level=warn"],
+      "passFiles": true,
+      "needs": "node_modules/prettier",
+      "setup": "npm install"
+    },
+    {
+      "name": "eslint",
+      "files": ["src/**/*.{ts,tsx}", "eslint.config.mjs"],
+      "run": ["node", "node_modules/eslint/bin/eslint.js", "src"],
+      "needs": "node_modules/eslint",
+      "setup": "npm install"
+    },
+    {
+      "name": "build and types",
+      "files": ["src/**/*.{ts,tsx}", "package.json", "tsconfig.json"],
+      "run": [
+        "node",
+        "node_modules/@raycast/api/bin/run.js",
+        "build",
+        "-I",
+        "-e",
+        "dist",
+        "-o",
+        "dist"
+      ],
+      "needs": "node_modules/@raycast/api",
+      "setup": "npm install",
+      "timeoutSeconds": 90
+    }
+  ]
+}
