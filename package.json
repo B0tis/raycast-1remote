@@ -17,7 +17,6 @@
     {
       "name": "search-connections",
       "title": "Search Connections",
-      "subtitle": "1Remote",
       "description": "Search your 1Remote connections, connect to them, or edit them.",
       "mode": "view"
     }
@@ -34,9 +33,8 @@
       "name": "dbPath",
       "title": "Database Path",
       "description": "Optional. Path to 1Remote.db. If empty, it is read from 1Remote.json (portable folder first, then %APPDATA%\\1Remote).",
-      "type": "textfield",
-      "required": false,
-      "placeholder": "C:UsersyouAppDataRoaming\u0001Remote\u0001Remote.db"
+      "type": "file",
+      "required": false
     },
     {
       "name": "showNoteDetail",

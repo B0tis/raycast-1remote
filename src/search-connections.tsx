@@ -9,6 +9,7 @@ import {
   Icon,
   Keyboard,
   List,
+  openExtensionPreferences,
   showHUD,
   showToast,
   Toast,
@@ -58,13 +59,12 @@ export default function Command() {
   const [tagFilter, setTagFilter] = useState(ALL_TAGS);
   const {
     data = [],
+    error,
     isLoading,
     revalidate,
     mutate,
-  } = useCachedPromise(async () => loadConnections(), [], {
-    onError: (error) => {
-      showFailureToast(error, { title: "Could not read the 1Remote database" });
-    },
+  } = useCachedPromise(loadConnections, [], {
+    failureToastOptions: { title: "Could not read the 1Remote database" },
   });
 
   const allTags = useMemo(
@@ -76,7 +76,7 @@ export default function Command() {
 
   async function handleConnect(connection: Connection) {
     try {
-      connect(connection);
+      await connect(connection);
       await showHUD(`Connecting to ${connection.name}`);
     } catch (error) {
       await showFailureToast(error, { title: "Could not start 1Remote" });
@@ -85,8 +85,16 @@ export default function Command() {
 
   async function handleConnectTag(tag: string) {
     try {
-      connectTag(tag);
+      await connectTag(tag);
       await showHUD(`Connecting all connections tagged #${tag}`);
+    } catch (error) {
+      await showFailureToast(error, { title: "Could not start 1Remote" });
+    }
+  }
+
+  async function handleOpen1Remote() {
+    try {
+      await activate1Remote();
     } catch (error) {
       await showFailureToast(error, { title: "Could not start 1Remote" });
     }
@@ -100,7 +108,7 @@ export default function Command() {
     });
     if (!confirmed) return;
     try {
-      await mutate(Promise.resolve(deleteConnection(connection.id)), {
+      await mutate(deleteConnection(connection.id), {
         optimisticUpdate: (current = []) => current.filter((c) => c.id !== connection.id),
       });
       await showToast({ style: Toast.Style.Success, title: "Connection deleted" });
@@ -123,17 +131,35 @@ export default function Command() {
         </List.Dropdown>
       }
     >
-      {!isLoading && (
-        <List.EmptyView
-          icon={Icon.Monitor}
-          title="No connections found"
-          actions={
-            <ActionPanel>
-              <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={() => activate1Remote()} />
-            </ActionPanel>
-          }
-        />
-      )}
+      {!isLoading &&
+        (error && data.length === 0 ? (
+          <List.EmptyView
+            icon={Icon.Warning}
+            title="Could not read the 1Remote database"
+            description={error.message}
+            actions={
+              <ActionPanel>
+                <Action
+                  title="Reload Connections"
+                  icon={Icon.ArrowClockwise}
+                  shortcut={Keyboard.Shortcut.Common.Refresh}
+                  onAction={revalidate}
+                />
+                <Action title="Open Extension Preferences" icon={Icon.Gear} onAction={openExtensionPreferences} />
+              </ActionPanel>
+            }
+          />
+        ) : (
+          <List.EmptyView
+            icon={Icon.Monitor}
+            title="No connections found"
+            actions={
+              <ActionPanel>
+                <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={handleOpen1Remote} />
+              </ActionPanel>
+            }
+          />
+        ))}
       {visible.map((connection) => {
         const iconPath = getIconPath(connection, environment.supportPath);
         return (
@@ -240,7 +266,7 @@ export default function Command() {
                     shortcut={Keyboard.Shortcut.Common.Duplicate}
                     target={<DuplicateConnectionForm connection={connection} onSaved={revalidate} />}
                   />
-                  <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={() => activate1Remote()} />
+                  <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={handleOpen1Remote} />
                   <Action
                     title="Reload Connections"
                     icon={Icon.ArrowClockwise}

@@ -46,13 +46,16 @@ export default function EditConnectionForm({ connection, onSaved }: Props) {
     },
     validation: {
       DisplayName: FormValidation.Required,
-      Port: (value) => (value && !/^\d{1,5}$/.test(value) ? "Port must be a number" : undefined),
+      Port: (value) =>
+        value && (!/^\d{1,5}$/.test(value) || Number(value) < 1 || Number(value) > 65535)
+          ? "Port must be a number between 1 and 65535"
+          : undefined,
       ColorHex: (value) =>
         value && !/^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value) ? "Use #RRGGBB or #AARRGGBB" : undefined,
     },
     async onSubmit(values) {
       try {
-        updateConnection(connection.id, {
+        await updateConnection(connection.id, {
           DisplayName: values.DisplayName.trim(),
           Address: values.Address.trim(),
           Port: values.Port.trim(),
@@ -91,7 +94,7 @@ export default function EditConnectionForm({ connection, onSaved }: Props) {
       <Form.TextField title="User Name" placeholder="User name" {...itemProps.UserName} />
       {hasDomain && <Form.TextField title="Domain" placeholder="Domain" {...itemProps.Domain} />}
       <Form.TextField title="Tags" placeholder="tag1, tag2" info="Comma-separated" {...itemProps.Tags} />
-      <Form.TextArea title="Note" enableMarkdown {...itemProps.Note} />
+      <Form.TextArea title="Note" placeholder="Notes about this connection" enableMarkdown {...itemProps.Note} />
       <Form.TextField title="Color" placeholder="#FF15C600" {...itemProps.ColorHex} />
       <Form.Description text="Passwords, credentials and protocol-specific settings are encrypted or complex — edit those in 1Remote." />
     </Form>
@@ -105,7 +108,7 @@ export function DuplicateConnectionForm({ connection, onSaved }: Props) {
     validation: { DisplayName: FormValidation.Required },
     async onSubmit(values) {
       try {
-        duplicateConnection(connection, values.DisplayName.trim());
+        await duplicateConnection(connection, values.DisplayName.trim());
         await showToast({ style: Toast.Style.Success, title: "Connection duplicated" });
         onSaved();
         pop();
