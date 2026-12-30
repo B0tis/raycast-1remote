@@ -1,5 +1,6 @@
 import { environment, getPreferenceValues } from "@raycast/api";
-import { execFileSync, spawn } from "node:child_process";
+import { runPowerShellScript } from "@raycast/utils";
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -32,6 +33,13 @@ export interface Connection {
   lastConnected?: number;
 }
 
+export interface LoadedConnections {
+  /** The database the connections were read from. Writes only go to this file. */
+  dbPath: string;
+  connections: Connection[];
+  skipped: number;
+}
+
 export interface EditableFields {
   DisplayName: string;
   Address: string;
@@ -44,6 +52,7 @@ export interface EditableFields {
 }
 
 const SERVERS_TIMESTAMP_KEY = "UpdateTimestamp_Servers";
+const CONNECTION_GONE = "Connection no longer exists in the 1Remote database.";
 
 function readJsonFile<T>(file: string): T | undefined {
   try {
@@ -58,22 +67,27 @@ const EXE_NAME = "1Remote.exe";
 const isExe = (file: string | undefined): file is string =>
   !!file && path.basename(file).toLowerCase() === EXE_NAME.toLowerCase() && fs.existsSync(file);
 
-function runQuiet(file: string, args: string[]): string {
-  try {
-    return execFileSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 5000, stdio: "pipe" });
-  } catch {
-    return "";
-  }
+function runQuiet(file: string, args: string[]): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(file, args, { encoding: "utf8", windowsHide: true, timeout: 5000 }, (error, stdout) =>
+      resolve(error ? "" : stdout),
+    );
+  });
 }
 
 // 1Remote registers itself here when "start with Windows" is enabled.
-function findInAutostart(): string | undefined {
-  const output = runQuiet("reg", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "/v", "1Remote"]);
+async function findInAutostart(): Promise<string | undefined> {
+  const output = await runQuiet("reg", [
+    "query",
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+    "/v",
+    "1Remote",
+  ]);
   const match = output.match(/REG_\w+\s+"?([^"\r\n]+?\.exe)"?/i);
   return match?.[1];
 }
 
-function findInKnownFolders(): string | undefined {
+async function findInKnownFolders(): Promise<string | undefined> {
   const env = process.env;
   const candidates = [
     env.LOCALAPPDATA && path.join(env.LOCALAPPDATA, "Programs", "1Remote", EXE_NAME),
@@ -86,7 +100,7 @@ function findInKnownFolders(): string | undefined {
 }
 
 // Slower fallback: running process, then desktop / start menu shortcuts.
-function findViaPowerShell(): string | undefined {
+async function findViaPowerShell(): Promise<string | undefined> {
   const script = `
 $p = Get-Process -Name 1Remote -ErrorAction SilentlyContinue | Where-Object Path | Select-Object -First 1 -ExpandProperty Path
 if ($p) { $p; exit }
@@ -95,17 +109,23 @@ $dirs = @([Environment]::GetFolderPath('Desktop'), [Environment]::GetFolderPath(
 Get-ChildItem -Path $dirs -Filter '*1Remote*.lnk' -Recurse -ErrorAction SilentlyContinue |
   ForEach-Object { $shell.CreateShortcut($_.FullName).TargetPath } |
   Where-Object { $_ -like '*1Remote.exe' } | Select-Object -First 1`;
-  const output = runQuiet("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]).trim();
-  return output.split(/\r?\n/)[0]?.trim() || undefined;
+  try {
+    // The script goes in through stdin, where PowerShell only runs a multi-line statement after a blank line.
+    const output = await runPowerShellScript(`${script}\n\n`, { timeout: 5000 });
+    return output.trim().split(/\r?\n/)[0]?.trim() || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
-function findOnPath(): string | undefined {
-  return runQuiet("where.exe", [EXE_NAME]).split(/\r?\n/)[0]?.trim() || undefined;
+async function findOnPath(): Promise<string | undefined> {
+  return (await runQuiet("where.exe", [EXE_NAME])).split(/\r?\n/)[0]?.trim() || undefined;
 }
 
 let resolvedExePath: string | undefined;
+let pendingExePath: Promise<string> | undefined;
 
-export function getExePath(): string {
+export async function getExePath(): Promise<string> {
   const { exePath } = getPreferenceValues<Preferences>();
   if (exePath) {
     if (isExe(exePath)) return exePath;
@@ -113,15 +133,24 @@ export function getExePath(): string {
   }
   if (isExe(resolvedExePath)) return resolvedExePath;
 
+  // Share one discovery run between concurrent callers.
+  pendingExePath ??= discoverExePath().finally(() => (pendingExePath = undefined));
+  return pendingExePath;
+}
+
+async function discoverExePath(): Promise<string> {
   const cacheFile = path.join(environment.supportPath, "exe-path.txt");
-  const cached = fs.existsSync(cacheFile) ? fs.readFileSync(cacheFile, "utf8").trim() : undefined;
+  const cached = await fs.promises.readFile(cacheFile, "utf8").then(
+    (text) => text.trim(),
+    () => undefined,
+  );
   if (isExe(cached)) return (resolvedExePath = cached);
 
   for (const finder of [findInAutostart, findInKnownFolders, findViaPowerShell, findOnPath]) {
-    const found = finder();
+    const found = await finder();
     if (isExe(found)) {
-      fs.mkdirSync(environment.supportPath, { recursive: true });
-      fs.writeFileSync(cacheFile, found);
+      await fs.promises.mkdir(environment.supportPath, { recursive: true });
+      await fs.promises.writeFile(cacheFile, found);
       return (resolvedExePath = found);
     }
   }
@@ -131,41 +160,50 @@ export function getExePath(): string {
 }
 
 // Mirrors 1Remote's AppInit: portable mode keeps everything next to the exe, otherwise %APPDATA% / %LOCALAPPDATA%.
-function getAppPaths() {
-  const exeDir = path.dirname(getExePath());
+async function getAppPaths() {
+  const exeDir = path.dirname(await getExePath());
   const isPortable =
     !fs.existsSync(path.join(exeDir, "FORCE_INTO_APPDATA_MODE")) &&
     (fs.existsSync(path.join(exeDir, "FORCE_INTO_PORTABLE_MODE")) || fs.existsSync(path.join(exeDir, "1Remote.json")));
-  if (isPortable) return { baseDir: exeDir, localityBaseDir: exeDir };
+  if (isPortable) return { exeDir, baseDir: exeDir, localityBaseDir: exeDir };
   const appData = process.env.APPDATA ?? path.join(os.homedir(), "AppData", "Roaming");
   const localAppData = process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
-  return { baseDir: path.join(appData, "1Remote"), localityBaseDir: path.join(localAppData, "1Remote") };
+  return { exeDir, baseDir: path.join(appData, "1Remote"), localityBaseDir: path.join(localAppData, "1Remote") };
 }
 
-export function getDbPath(): string {
+export async function getDbPath(): Promise<string> {
   const { dbPath } = getPreferenceValues<Preferences>();
-  if (dbPath?.trim()) return dbPath.trim();
-  const { baseDir } = getAppPaths();
+  if (dbPath) {
+    if (fs.existsSync(dbPath)) return dbPath;
+    throw new Error(`1Remote database not found at "${dbPath}". Fix or clear the path in the extension preferences.`);
+  }
+  const { exeDir, baseDir } = await getAppPaths();
   const profile = readJsonFile<{ SqliteDatabasePath?: string }>(path.join(baseDir, "1Remote.json"));
-  const resolved = profile?.SqliteDatabasePath || path.join(baseDir, "1Remote.db");
+  // 1Remote sets its working directory to the exe folder, so relative paths start there, even in AppData mode.
+  const resolved = profile?.SqliteDatabasePath
+    ? path.resolve(exeDir, profile.SqliteDatabasePath)
+    : path.join(baseDir, "1Remote.db");
   if (!fs.existsSync(resolved)) throw new Error(`1Remote database not found at "${resolved}".`);
   return resolved;
 }
 
-function readConnectRecords(): Record<string, number> {
-  const { localityBaseDir } = getAppPaths();
+async function readConnectRecords(): Promise<Record<string, number>> {
+  const { localityBaseDir } = await getAppPaths();
   const file = path.join(localityBaseDir, ".locality", ".connection_records.json");
   return readJsonFile<{ ConnectRecodes?: Record<string, number> }>(file)?.ConnectRecodes ?? {};
 }
 
-function openDb(readOnly: boolean): DatabaseSync {
-  const db = new DatabaseSync(getDbPath(), { readOnly });
+function openDb(dbPath: string, readOnly: boolean): DatabaseSync {
+  const db = new DatabaseSync(dbPath, { readOnly });
   db.exec("PRAGMA busy_timeout = 5000");
   return db;
 }
 
-function withWriteTransaction(work: (db: DatabaseSync) => void) {
-  const db = openDb(false);
+async function withWriteTransaction(dbPath: string, work: (db: DatabaseSync) => void) {
+  if ((await getDbPath()) !== dbPath) {
+    throw new Error("1Remote now uses a different database. Nothing was changed. Try again from the reloaded list.");
+  }
+  const db = openDb(dbPath, false);
   try {
     db.exec("BEGIN IMMEDIATE");
     try {
@@ -185,11 +223,33 @@ function withWriteTransaction(work: (db: DatabaseSync) => void) {
   }
 }
 
-function toConnection(
-  row: { Id: string; Protocol: string; ClassVersion: string; Json: string },
-  records: Record<string, number>,
-): Connection {
-  const json = JSON.parse(row.Json) as ServerJson;
+interface ServerRow {
+  Id: string;
+  Protocol: string;
+  ClassVersion: string;
+  Json: string;
+}
+
+// Does not pass on the parser's error, because its message quotes the row's content.
+function parseServerJson(text: string): ServerJson | undefined {
+  try {
+    const json: unknown = JSON.parse(text);
+    return typeof json === "object" && json !== null && !Array.isArray(json) ? (json as ServerJson) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readServer(db: DatabaseSync, id: string): { row: ServerRow; json: ServerJson } {
+  const row = db.prepare("SELECT Id, Protocol, ClassVersion, Json FROM Servers WHERE Id = ?").get(id) as
+    ServerRow | undefined;
+  if (!row) throw new Error(CONNECTION_GONE);
+  const json = parseServerJson(row.Json);
+  if (!json) throw new Error("The data of this connection in the 1Remote database is not valid.");
+  return { row, json };
+}
+
+function toConnection(row: ServerRow, json: ServerJson, records: Record<string, number>): Connection {
   return {
     id: row.Id,
     protocol: row.Protocol,
@@ -205,29 +265,29 @@ function toConnection(
   };
 }
 
-export function loadConnections(): Connection[] {
-  const records = readConnectRecords();
-  const db = openDb(true);
+export async function loadConnections(): Promise<LoadedConnections> {
+  const records = await readConnectRecords();
+  const dbPath = await getDbPath();
+  const db = openDb(dbPath, true);
   try {
-    const rows = db.prepare("SELECT Id, Protocol, ClassVersion, Json FROM Servers").all() as {
-      Id: string;
-      Protocol: string;
-      ClassVersion: string;
-      Json: string;
-    }[];
-    return rows
-      .map((row) => toConnection(row, records))
-      .sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0) || a.name.localeCompare(b.name));
+    const rows = db.prepare("SELECT Id, Protocol, ClassVersion, Json FROM Servers").all() as unknown as ServerRow[];
+    const connections: Connection[] = [];
+    for (const row of rows) {
+      const json = parseServerJson(row.Json);
+      if (json) connections.push(toConnection(row, json, records));
+      else console.error(`Skipped connection ${row.Id}: its data is not valid`);
+    }
+    connections.sort((a, b) => (b.lastConnected ?? 0) - (a.lastConnected ?? 0) || a.name.localeCompare(b.name));
+    return { dbPath, connections, skipped: rows.length - connections.length };
   } finally {
     db.close();
   }
 }
 
-export function updateConnection(id: string, fields: EditableFields) {
-  withWriteTransaction((db) => {
-    const row = db.prepare("SELECT Json FROM Servers WHERE Id = ?").get(id) as { Json: string } | undefined;
-    if (!row) throw new Error("Connection no longer exists in the 1Remote database.");
-    const json = JSON.parse(row.Json) as ServerJson;
+/** Writes only the given fields. Everything else in the row stays as it is stored. */
+export async function updateConnection(dbPath: string, id: string, fields: Partial<EditableFields>) {
+  await withWriteTransaction(dbPath, (db) => {
+    const { json } = readServer(db, id);
     const { Domain, ...rest } = fields;
     Object.assign(json, rest);
     if (Domain !== undefined && "Domain" in json) json.Domain = Domain;
@@ -235,31 +295,38 @@ export function updateConnection(id: string, fields: EditableFields) {
   });
 }
 
-export function duplicateConnection(source: Connection, newName: string): string {
+export async function duplicateConnection(dbPath: string, sourceId: string, newName: string): Promise<string> {
   const id = newUlid();
-  const json: ServerJson = { ...source.json, DisplayName: newName };
-  withWriteTransaction((db) => {
+  await withWriteTransaction(dbPath, (db) => {
+    const { row, json } = readServer(db, sourceId);
     db.prepare("INSERT INTO Servers (Id, Protocol, ClassVersion, Json) VALUES (?, ?, ?, ?)").run(
       id,
-      source.protocol,
-      source.classVersion,
-      JSON.stringify(json),
+      row.Protocol,
+      row.ClassVersion,
+      JSON.stringify({ ...json, DisplayName: newName }),
     );
   });
   return id;
 }
 
-export function deleteConnection(id: string) {
-  withWriteTransaction((db) => {
-    db.prepare("DELETE FROM Servers WHERE Id = ?").run(id);
+export async function deleteConnection(dbPath: string, id: string) {
+  await withWriteTransaction(dbPath, (db) => {
+    const { changes } = db.prepare("DELETE FROM Servers WHERE Id = ?").run(id);
+    if (!changes) throw new Error(CONNECTION_GONE);
   });
 }
 
-function launch(args: string[]) {
-  const exe = getExePath();
-  // Portable 1Remote resolves its data folder from the working directory.
-  const child = spawn(exe, args, { cwd: path.dirname(exe), detached: true, stdio: "ignore", windowsHide: false });
-  child.unref();
+async function launch(args: string[]): Promise<void> {
+  const exe = await getExePath();
+  return new Promise<void>((resolve, reject) => {
+    // Portable 1Remote resolves its data folder from the working directory.
+    const child = spawn(exe, args, { cwd: path.dirname(exe), detached: true, stdio: "ignore", windowsHide: false });
+    child.once("error", reject);
+    child.once("spawn", () => {
+      child.unref();
+      resolve();
+    });
+  });
 }
 
 export const connect = (connection: Connection) => launch([`ULID:${connection.id}`]);

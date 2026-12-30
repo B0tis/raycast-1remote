@@ -9,12 +9,13 @@ import {
   Icon,
   Keyboard,
   List,
+  openExtensionPreferences,
   showHUD,
   showToast,
   Toast,
 } from "@raycast/api";
 import { showFailureToast, useCachedPromise } from "@raycast/utils";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import EditConnectionForm, { DuplicateConnectionForm } from "./edit-connection";
 import {
   activate1Remote,
@@ -24,9 +25,11 @@ import {
   deleteConnection,
   getIconPath,
   loadConnections,
+  LoadedConnections,
 } from "./lib/one-remote";
 
 const ALL_TAGS = "__all__";
+const NOTHING_LOADED: LoadedConnections = { dbPath: "", connections: [], skipped: 0 };
 
 function protocolColor(protocol: string): Color {
   switch (protocol.toUpperCase()) {
@@ -56,27 +59,36 @@ export default function Command() {
   const { showNoteDetail } = getPreferenceValues<Preferences>();
   const [isShowingDetail, setIsShowingDetail] = useState(showNoteDetail ?? false);
   const [tagFilter, setTagFilter] = useState(ALL_TAGS);
-  const {
-    data = [],
-    isLoading,
-    revalidate,
-    mutate,
-  } = useCachedPromise(async () => loadConnections(), [], {
-    onError: (error) => {
-      showFailureToast(error, { title: "Could not read the 1Remote database" });
+  const lastSkipped = useRef(0);
+  const { data, error, isLoading, revalidate } = useCachedPromise(loadConnections, [], {
+    failureToastOptions: { title: "Could not read the 1Remote database" },
+    async onData({ skipped }) {
+      // Only when the number changes, so that it does not replace the toast of each save.
+      if (skipped === lastSkipped.current) return;
+      lastSkipped.current = skipped;
+      if (skipped === 0) return;
+      await showToast({
+        style: Toast.Style.Failure,
+        title: skipped === 1 ? "1 connection skipped" : `${skipped} connections skipped`,
+        message: "Data in the 1Remote database is not valid",
+      });
     },
   });
+  // Older versions cached a bare array without the database path. Ignore it until the reload is done.
+  const { dbPath, connections } = typeof data?.dbPath === "string" ? data : NOTHING_LOADED;
 
   const allTags = useMemo(
     () =>
-      [...new Set(data.flatMap((c) => c.tags))].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" })),
-    [data],
+      [...new Set(connections.flatMap((c) => c.tags))].sort((a, b) =>
+        a.localeCompare(b, undefined, { sensitivity: "base" }),
+      ),
+    [connections],
   );
-  const visible = tagFilter === ALL_TAGS ? data : data.filter((c) => c.tags.includes(tagFilter));
+  const visible = tagFilter === ALL_TAGS ? connections : connections.filter((c) => c.tags.includes(tagFilter));
 
   async function handleConnect(connection: Connection) {
     try {
-      connect(connection);
+      await connect(connection);
       await showHUD(`Connecting to ${connection.name}`);
     } catch (error) {
       await showFailureToast(error, { title: "Could not start 1Remote" });
@@ -85,8 +97,16 @@ export default function Command() {
 
   async function handleConnectTag(tag: string) {
     try {
-      connectTag(tag);
+      await connectTag(tag);
       await showHUD(`Connecting all connections tagged #${tag}`);
+    } catch (error) {
+      await showFailureToast(error, { title: "Could not start 1Remote" });
+    }
+  }
+
+  async function handleOpen1Remote() {
+    try {
+      await activate1Remote();
     } catch (error) {
       await showFailureToast(error, { title: "Could not start 1Remote" });
     }
@@ -100,12 +120,12 @@ export default function Command() {
     });
     if (!confirmed) return;
     try {
-      await mutate(Promise.resolve(deleteConnection(connection.id)), {
-        optimisticUpdate: (current = []) => current.filter((c) => c.id !== connection.id),
-      });
+      await deleteConnection(dbPath, connection.id);
       await showToast({ style: Toast.Style.Success, title: "Connection deleted" });
     } catch (error) {
       await showFailureToast(error, { title: "Could not delete connection" });
+    } finally {
+      revalidate();
     }
   }
 
@@ -123,17 +143,35 @@ export default function Command() {
         </List.Dropdown>
       }
     >
-      {!isLoading && (
-        <List.EmptyView
-          icon={Icon.Monitor}
-          title="No connections found"
-          actions={
-            <ActionPanel>
-              <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={() => activate1Remote()} />
-            </ActionPanel>
-          }
-        />
-      )}
+      {!isLoading &&
+        (error && connections.length === 0 ? (
+          <List.EmptyView
+            icon={Icon.Warning}
+            title="Could not read the 1Remote database"
+            description={error.message}
+            actions={
+              <ActionPanel>
+                <Action
+                  title="Reload Connections"
+                  icon={Icon.ArrowClockwise}
+                  shortcut={Keyboard.Shortcut.Common.Refresh}
+                  onAction={revalidate}
+                />
+                <Action title="Open Extension Preferences" icon={Icon.Gear} onAction={openExtensionPreferences} />
+              </ActionPanel>
+            }
+          />
+        ) : (
+          <List.EmptyView
+            icon={Icon.Monitor}
+            title="No connections found"
+            actions={
+              <ActionPanel>
+                <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={handleOpen1Remote} />
+              </ActionPanel>
+            }
+          />
+        ))}
       {visible.map((connection) => {
         const iconPath = getIconPath(connection, environment.supportPath);
         return (
@@ -197,12 +235,12 @@ export default function Command() {
                     title="Edit Connection"
                     icon={Icon.Pencil}
                     shortcut={Keyboard.Shortcut.Common.Edit}
-                    target={<EditConnectionForm connection={connection} onSaved={revalidate} />}
+                    target={<EditConnectionForm connection={connection} dbPath={dbPath} refreshList={revalidate} />}
                   />
                   <Action
                     title={isShowingDetail ? "Hide Details" : "Show Details"}
                     icon={Icon.Sidebar}
-                    shortcut={{ Windows: { modifiers: ["ctrl"], key: "d" }, macOS: { modifiers: ["cmd"], key: "d" } }}
+                    shortcut={Keyboard.Shortcut.Common.ToggleQuickLook}
                     onAction={() => setIsShowingDetail((value) => !value)}
                   />
                 </ActionPanel.Section>
@@ -221,12 +259,14 @@ export default function Command() {
                 <ActionPanel.Section>
                   <Action.CopyToClipboard
                     title="Copy Address"
+                    icon={Icon.Clipboard}
                     content={hostLabel(connection)}
                     shortcut={Keyboard.Shortcut.Common.Copy}
                   />
                   {connection.userName && (
                     <Action.CopyToClipboard
                       title="Copy User Name"
+                      icon={Icon.Clipboard}
                       content={connection.userName}
                       shortcut={{
                         Windows: { modifiers: ["ctrl", "shift"], key: "u" },
@@ -238,9 +278,11 @@ export default function Command() {
                     title="Duplicate Connection"
                     icon={Icon.CopyClipboard}
                     shortcut={Keyboard.Shortcut.Common.Duplicate}
-                    target={<DuplicateConnectionForm connection={connection} onSaved={revalidate} />}
+                    target={
+                      <DuplicateConnectionForm connection={connection} dbPath={dbPath} refreshList={revalidate} />
+                    }
                   />
-                  <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={() => activate1Remote()} />
+                  <Action title="Open 1Remote" icon={Icon.AppWindow} onAction={handleOpen1Remote} />
                   <Action
                     title="Reload Connections"
                     icon={Icon.ArrowClockwise}
